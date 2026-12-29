@@ -54,11 +54,112 @@ pub fn next_data_extent(
     Ok(Some((data_off, hole_off - data_off)))
 }
 
+const COPY_CHUNK_SIZE: usize = 1 << 20;
+
+/// Copy `len` bytes from `src` at `src_offset` to `dst` at `dst_offset` using
+/// Linux `copy_file_range(2)`. Returns the number of bytes copied before
+/// either finishing (`== len`) or hitting a condition where the caller should
+/// finish the remaining tail via the userspace buffer (`< len`). Fatal I/O
+/// errors (such as `ENOSPC`, `EIO`, or `EBADF`) are returned immediately.
+fn copy_range_kernel(
+    src: &File,
+    src_offset: u64,
+    dst: &File,
+    dst_offset: u64,
+    len: u64,
+) -> io::Result<u64> {
+    let (Ok(mut off_in), Ok(mut off_out)) = (
+        libc::off64_t::try_from(src_offset),
+        libc::off64_t::try_from(dst_offset),
+    ) else {
+        return Ok(0);
+    };
+
+    let src_fd = src.as_raw_fd();
+    let dst_fd = dst.as_raw_fd();
+    let mut copied = 0u64;
+
+    while copied < len {
+        let to_copy = usize::try_from(len - copied).unwrap_or(usize::MAX);
+        // SAFETY: `src` and `dst` are valid open file descriptors for the
+        // duration of the borrows, and `off_in`/`off_out` point to valid
+        // initialized `off64_t` values.
+        let n =
+            unsafe { libc::copy_file_range(src_fd, &mut off_in, dst_fd, &mut off_out, to_copy, 0) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(
+                    libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM,
+                ) => return Ok(copied),
+                _ => return Err(err),
+            }
+        }
+        if n == 0 {
+            // Either genuine premature EOF or a special filesystem where
+            // copy_file_range reports 0; let the buffered fallback read or
+            // surface UnexpectedEof.
+            return Ok(copied);
+        }
+        copied += n as u64;
+    }
+
+    Ok(copied)
+}
+
+/// Copy `len` bytes from `src` at `src_offset` to `dst` at `dst_offset`
+/// through a reusable userspace bounce buffer allocated lazily up to
+/// `COPY_CHUNK_SIZE`.
+fn copy_range_buffered(
+    src: &File,
+    src_offset: u64,
+    dst: &File,
+    dst_offset: u64,
+    len: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let want = usize::try_from(len)
+        .unwrap_or(COPY_CHUNK_SIZE)
+        .min(COPY_CHUNK_SIZE);
+    if buf.len() < want {
+        buf.resize(want, 0);
+    }
+
+    let mut done = 0u64;
+    while done < len {
+        let this = usize::try_from(len - done)
+            .unwrap_or(COPY_CHUNK_SIZE)
+            .min(COPY_CHUNK_SIZE);
+        let slice = &mut buf[..this];
+        let read = match src.read_at(slice, src_offset + done) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "read_at returned 0 before end of range",
+                ));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        dst.write_all_at(&slice[..read], dst_offset + done)?;
+        done += read as u64;
+    }
+
+    Ok(())
+}
+
 /// Copy `[src_offset, src_offset+len)` of `src` to `dst` at `dst_offset`,
 /// writing only the populated extents so `dst` keeps its holes. `dst` must
-/// already be sized (e.g. via `set_len`). Returns `Ok(true)` if the region
-/// was written sparsely, or `Ok(false)` if `SEEK_HOLE` is unsupported on the
-/// source fd (caller should fall back to a dense copy).
+/// already be sized (e.g. via `set_len`). Each extent is copied via
+/// `copy_file_range(2)` when supported, falling back to a lazily allocated
+/// userspace buffer otherwise. Returns `Ok(true)` if the region was written
+/// sparsely, or `Ok(false)` if `SEEK_HOLE` is unsupported on the source fd
+/// (caller should fall back to a dense copy).
 pub fn write_region_sparse(
     src: &File,
     src_offset: u64,
@@ -70,6 +171,9 @@ pub fn write_region_sparse(
     let end = src_offset
         .checked_add(len)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
+    dst_offset
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
 
     // First call to next_data_extent doubles as a SEEK_HOLE-support probe:
     // a non-ENXIO error means the filesystem doesn't support sparse-seek;
@@ -79,41 +183,37 @@ pub fn write_region_sparse(
         Err(_) => return Ok(false),
     };
 
-    const CHUNK: usize = 1 << 20;
-    let mut buf = vec![0u8; CHUNK];
+    let mut use_copy_file_range = true;
+    let mut buf = Vec::new();
 
     while let Some((data_off, ext_len)) = next {
         debug_assert!(data_off >= src_offset);
         let in_region = data_off
             .checked_sub(src_offset)
             .expect("extent precedes src_offset");
-        let mut written = 0u64;
-        while written < ext_len {
-            let this = ((ext_len - written) as usize).min(CHUNK);
-            let slice = &mut buf[..this];
-            let read = src.read_at(slice, data_off + written)?;
-            if read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "read_at returned 0 inside data extent",
-                ));
+        let dst_off = dst_offset + in_region;
+
+        let copied = if use_copy_file_range {
+            let n = copy_range_kernel(src, data_off, dst, dst_off, ext_len)?;
+            if n < ext_len {
+                use_copy_file_range = false;
             }
-            let mut wrote_total = 0;
-            while wrote_total < read {
-                let n = dst.write_at(
-                    &slice[wrote_total..read],
-                    dst_offset + in_region + written + wrote_total as u64,
-                )?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write_at returned 0",
-                    ));
-                }
-                wrote_total += n;
-            }
-            written += read as u64;
+            n
+        } else {
+            0
+        };
+
+        if copied < ext_len {
+            copy_range_buffered(
+                src,
+                data_off + copied,
+                dst,
+                dst_off + copied,
+                ext_len - copied,
+                &mut buf,
+            )?;
         }
+
         // Subsequent next_data_extent failures are real I/O errors, not
         // unsupported-FS, since the first probe succeeded.
         next = next_data_extent(src_fd, data_off + ext_len, end)?;
@@ -123,7 +223,7 @@ pub fn write_region_sparse(
 
 /// Copy `[src_offset, src_offset+len)` of `src` to `dst` at `dst_offset`,
 /// keeping `dst` sparse when the source filesystem supports `SEEK_HOLE` and
-/// falling back to a dense byte copy otherwise (e.g. hugetlbfs). `dst` must
+/// falling back to a dense copy otherwise (e.g. hugetlbfs). `dst` must
 /// already be sized (e.g. via `set_len`). This is the sparse-or-dense wrapper
 /// shared by all file-to-file copy consumers (e.g. the offload daemon).
 pub fn copy_region(
@@ -136,15 +236,21 @@ pub fn copy_region(
     if write_region_sparse(src, src_offset, dst, dst_offset, len)? {
         return Ok(());
     }
+    if len == 0 {
+        return Ok(());
+    }
     // Dense fallback: source filesystem lacks SEEK_HOLE (e.g. hugetlbfs).
-    const CHUNK: usize = 1 << 20;
-    let mut buf = vec![0u8; CHUNK];
-    let mut done = 0u64;
-    while done < len {
-        let this = ((len - done) as usize).min(CHUNK);
-        src.read_exact_at(&mut buf[..this], src_offset + done)?;
-        dst.write_all_at(&buf[..this], dst_offset + done)?;
-        done += this as u64;
+    let copied = copy_range_kernel(src, src_offset, dst, dst_offset, len)?;
+    if copied < len {
+        let mut buf = Vec::new();
+        copy_range_buffered(
+            src,
+            src_offset + copied,
+            dst,
+            dst_offset + copied,
+            len - copied,
+            &mut buf,
+        )?;
     }
     Ok(())
 }
@@ -170,14 +276,17 @@ pub fn clone_file_range(src: &File, dst: &File, len: u64) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
     use std::os::unix::fs::FileExt;
     use std::{assert_matches, fs, io};
 
     use vm_allocator::page_size::get_page_size;
 
-    use super::{clone_file_range, next_data_extent, write_region_sparse};
+    use super::{
+        COPY_CHUNK_SIZE, clone_file_range, copy_range_buffered, copy_range_kernel, copy_region,
+        next_data_extent, write_region_sparse,
+    };
 
     fn make_memfd(size: u64) -> fs::File {
         // SAFETY: memfd_create is a self-contained syscall; we own the
@@ -452,5 +561,239 @@ mod tests {
                 "unexpected clone error: {e}"
             ),
         }
+    }
+
+    #[test]
+    fn write_region_sparse_same_fs_preserves_holes_and_dst_cursor() {
+        let page_size = get_page_size();
+        let src_tmp = tempfile::NamedTempFile::new().unwrap();
+        let src = src_tmp.reopen().unwrap();
+        sparse_layout(
+            &src,
+            page_size * 16,
+            &[
+                (page_size * 2, page_size * 2, 0x3A),
+                (page_size * 9, page_size * 3, 0x7C),
+            ],
+        );
+
+        let dst_tmp = tempfile::NamedTempFile::new().unwrap();
+        let dst = dst_tmp.reopen().unwrap();
+        dst.write_all_at(&vec![0xFE; (page_size * 16) as usize], 0)
+            .unwrap();
+        let mut dst_cursor = dst.try_clone().unwrap();
+        dst_cursor.seek(SeekFrom::Start(137)).unwrap();
+
+        let used = write_region_sparse(&src, 0, &dst, 0, page_size * 16).unwrap();
+        assert!(used);
+        assert_eq!(dst_cursor.stream_position().unwrap(), 137);
+
+        let buf = fs::read(dst_tmp.path()).unwrap();
+        let p = page_size as usize;
+        assert!(buf[..p * 2].iter().all(|&b| b == 0xFE));
+        assert!(buf[p * 2..p * 4].iter().all(|&b| b == 0x3A));
+        assert!(buf[p * 4..p * 9].iter().all(|&b| b == 0xFE));
+        assert!(buf[p * 9..p * 12].iter().all(|&b| b == 0x7C));
+        assert!(buf[p * 12..].iter().all(|&b| b == 0xFE));
+    }
+
+    #[test]
+    fn write_region_sparse_empty_and_zero_len_leave_dst_untouched() {
+        let page_size = get_page_size();
+        let empty = make_memfd(page_size * 8);
+        let dst_tmp = tempfile::NamedTempFile::new().unwrap();
+        let dst = dst_tmp.reopen().unwrap();
+        dst.write_all_at(&vec![0xED; (page_size * 8) as usize], 0)
+            .unwrap();
+
+        assert!(write_region_sparse(&empty, 0, &dst, 0, page_size * 8).unwrap());
+        assert!(fs::read(dst_tmp.path()).unwrap().iter().all(|&b| b == 0xED));
+
+        let populated = make_memfd(page_size * 4);
+        populated
+            .write_all_at(&vec![0x11; (page_size * 4) as usize], 0)
+            .unwrap();
+        assert!(write_region_sparse(&populated, page_size, &dst, page_size, 0).unwrap());
+        assert!(fs::read(dst_tmp.path()).unwrap().iter().all(|&b| b == 0xED));
+    }
+
+    #[test]
+    fn write_region_sparse_multi_chunk_same_fs_and_cross_fs() {
+        let page_size = get_page_size();
+        let ext_len = (COPY_CHUNK_SIZE as u64) * 2 + page_size;
+        let total = ext_len + page_size * 2;
+        let pattern: Vec<u8> = (0..ext_len as usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+
+        // Cross-FS (memfd -> tempfile): exercises buffered multi-chunk fallback.
+        let src_memfd = make_memfd(total);
+        src_memfd.write_all_at(&pattern, page_size).unwrap();
+        punch_hole(&src_memfd, 0, page_size);
+        punch_hole(&src_memfd, page_size + ext_len, page_size);
+
+        let dst_cross = tempfile::NamedTempFile::new().unwrap();
+        let dst_f = dst_cross.reopen().unwrap();
+        dst_f.write_all_at(&vec![0xFE; total as usize], 0).unwrap();
+        assert!(write_region_sparse(&src_memfd, 0, &dst_f, 0, total).unwrap());
+        let got_cross = fs::read(dst_cross.path()).unwrap();
+        assert!(got_cross[..page_size as usize].iter().all(|&b| b == 0xFE));
+        assert_eq!(
+            &got_cross[page_size as usize..(page_size + ext_len) as usize],
+            pattern.as_slice()
+        );
+        assert!(
+            got_cross[(page_size + ext_len) as usize..]
+                .iter()
+                .all(|&b| b == 0xFE)
+        );
+
+        // Same-FS (tempfile -> tempfile): exercises copy_file_range path.
+        let src_file_tmp = tempfile::NamedTempFile::new().unwrap();
+        let src_file = src_file_tmp.reopen().unwrap();
+        src_file.set_len(total).unwrap();
+        src_file.write_all_at(&pattern, page_size).unwrap();
+        punch_hole(&src_file, 0, page_size);
+        punch_hole(&src_file, page_size + ext_len, page_size);
+
+        let dst_same = tempfile::NamedTempFile::new().unwrap();
+        let dst_same_f = dst_same.reopen().unwrap();
+        dst_same_f
+            .write_all_at(&vec![0xFE; total as usize], 0)
+            .unwrap();
+        assert!(write_region_sparse(&src_file, 0, &dst_same_f, 0, total).unwrap());
+        assert_eq!(fs::read(dst_same.path()).unwrap(), got_cross);
+    }
+
+    #[test]
+    fn write_region_sparse_unaligned_and_same_file_overlap_fallback() {
+        let page_size = get_page_size();
+        let total = page_size * 4;
+        let data: Vec<u8> = (0..total as usize).map(|i| (i % 251) as u8).collect();
+
+        // Unaligned offsets on same-FS files.
+        let src_tmp = tempfile::NamedTempFile::new().unwrap();
+        let src = src_tmp.reopen().unwrap();
+        src.write_all_at(&data, 0).unwrap();
+        let dst_tmp = tempfile::NamedTempFile::new().unwrap();
+        let dst = dst_tmp.reopen().unwrap();
+        dst.write_all_at(&vec![0xCC; total as usize], 0).unwrap();
+
+        let src_off = 137u64;
+        let dst_off = 291u64;
+        let len = page_size + 513;
+        assert!(write_region_sparse(&src, src_off, &dst, dst_off, len).unwrap());
+        let got = fs::read(dst_tmp.path()).unwrap();
+        assert!(got[..dst_off as usize].iter().all(|&b| b == 0xCC));
+        assert_eq!(
+            &got[dst_off as usize..(dst_off + len) as usize],
+            &data[src_off as usize..(src_off + len) as usize]
+        );
+        assert!(got[(dst_off + len) as usize..].iter().all(|&b| b == 0xCC));
+
+        // Same-file overlapping forward copy: copy_file_range returns EINVAL,
+        // forcing fallback to the buffered copy path.
+        let overlap_tmp = tempfile::NamedTempFile::new().unwrap();
+        let overlap = overlap_tmp.reopen().unwrap();
+        overlap.write_all_at(&data, 0).unwrap();
+        assert!(write_region_sparse(&overlap, page_size, &overlap, 0, page_size * 2).unwrap());
+        let after = fs::read(overlap_tmp.path()).unwrap();
+        assert_eq!(
+            &after[..(page_size * 2) as usize],
+            &data[page_size as usize..(page_size * 3) as usize]
+        );
+    }
+
+    #[test]
+    fn write_region_sparse_rejects_range_overflow() {
+        let src = make_memfd(4096);
+        let dst = make_memfd(4096);
+
+        let err = write_region_sparse(&src, u64::MAX, &dst, 0, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = write_region_sparse(&src, 0, &dst, u64::MAX, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn copy_region_sparse_dense_and_zero_len() {
+        let page_size = get_page_size();
+        let total = page_size * 8;
+        let src_tmp = tempfile::NamedTempFile::new().unwrap();
+        let src = src_tmp.reopen().unwrap();
+        sparse_layout(&src, total, &[(page_size * 2, page_size * 3, 0x5B)]);
+
+        // Cross-FS copy_region (tempfile -> memfd, offload restore shape).
+        let dst_memfd = make_memfd(total);
+        copy_region(&src, 0, &dst_memfd, 0, total).unwrap();
+        let mut got = vec![0u8; total as usize];
+        dst_memfd.read_exact_at(&mut got, 0).unwrap();
+        assert!(got[..(page_size * 2) as usize].iter().all(|&b| b == 0));
+        assert!(
+            got[(page_size * 2) as usize..(page_size * 5) as usize]
+                .iter()
+                .all(|&b| b == 0x5B)
+        );
+        assert!(got[(page_size * 5) as usize..].iter().all(|&b| b == 0));
+
+        // Zero-length copy_region leaves destination intact.
+        copy_region(&src, 0, &dst_memfd, 0, 0).unwrap();
+        let mut got_after = vec![0u8; total as usize];
+        dst_memfd.read_exact_at(&mut got_after, 0).unwrap();
+        assert_eq!(got, got_after);
+
+        // Dense fallback path: /proc/version does not support SEEK_HOLE
+        // (returns EINVAL), so write_region_sparse returns Ok(false) and
+        // copy_region exercises its dense fallback branch.
+        let proc_version = fs::File::open("/proc/version").unwrap();
+        let dense_dst_tmp = tempfile::NamedTempFile::new().unwrap();
+        let dense_dst = dense_dst_tmp.reopen().unwrap();
+        dense_dst.write_all_at(&[0x99; 16], 0).unwrap();
+        copy_region(&proc_version, 0, &dense_dst, 0, 5).unwrap();
+        let dense_got = fs::read(dense_dst_tmp.path()).unwrap();
+        assert_eq!(&dense_got[..5], b"Linux");
+        assert!(dense_got[5..].iter().all(|&b| b == 0x99));
+
+        // Zero-length on non-SEEK_HOLE fd hits the dense `len == 0` early exit.
+        copy_region(&proc_version, 0, &dense_dst, 5, 0).unwrap();
+        let dense_after = fs::read(dense_dst_tmp.path()).unwrap();
+        assert_eq!(dense_after, dense_got);
+    }
+
+    #[test]
+    fn copy_range_helpers_fallback_and_error_semantics() {
+        let src_tmp = tempfile::NamedTempFile::new().unwrap();
+        let src = src_tmp.reopen().unwrap();
+        src.write_all_at(&[0x42; 8192], 0).unwrap();
+
+        // Overlapping ranges in the same file make copy_file_range return
+        // EINVAL, which must translate into Ok(0) (fallback) rather than Err.
+        assert_eq!(copy_range_kernel(&src, 0, &src, 4096, 4096).unwrap(), 4096);
+        assert_eq!(copy_range_kernel(&src, 0, &src, 2048, 4096).unwrap(), 0);
+
+        // Offsets exceeding i64::MAX must trigger Ok(0) fallback cleanly.
+        let dst_tmp = tempfile::NamedTempFile::new().unwrap();
+        let dst = dst_tmp.reopen().unwrap();
+        assert_eq!(copy_range_kernel(&src, u64::MAX, &dst, 0, 4096).unwrap(), 0);
+
+        // Premature EOF in copy_range_kernel returns partial progress (< len)
+        // so the buffered fallback surfaces UnexpectedEof.
+        let short_src = make_memfd(1024);
+        short_src.write_all_at(&[0x11; 1024], 0).unwrap();
+        let dst_memfd = make_memfd(4096);
+        assert_eq!(
+            copy_range_kernel(&short_src, 0, &dst_memfd, 0, 4096).unwrap(),
+            1024
+        );
+        let mut buf = Vec::new();
+        let err =
+            copy_range_buffered(&short_src, 1024, &dst_memfd, 1024, 3072, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Read-only destination causes EBADF, which must propagate as Err.
+        let ro_dst = fs::File::open(dst_tmp.path()).unwrap();
+        let err = copy_range_kernel(&src, 0, &ro_dst, 0, 4096).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 }

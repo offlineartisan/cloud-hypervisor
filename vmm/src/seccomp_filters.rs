@@ -755,6 +755,7 @@ fn vmm_thread_rules(
         (libc::SYS_close, vec![]),
         (libc::SYS_close_range, vec![]),
         (libc::SYS_connect, vec![]),
+        (libc::SYS_copy_file_range, vec![]),
         (libc::SYS_dup, vec![]),
         (libc::SYS_epoll_create1, vec![]),
         (libc::SYS_epoll_ctl, vec![]),
@@ -1423,5 +1424,27 @@ mod tests {
         for syscall in [libc::SYS_accept4, libc::SYS_setsockopt] {
             assert!(rules.iter().any(|(number, _)| *number == syscall));
         }
+    }
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn test_vmm_kvm_allows_copy_file_range() {
+        let rules = get_seccomp_rules(Thread::Vmm, Some(HypervisorType::Kvm)).unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|(number, _)| *number == libc::SYS_copy_file_range)
+        );
+    }
+
+    #[cfg(feature = "mshv")]
+    #[test]
+    fn test_vmm_mshv_allows_copy_file_range() {
+        let rules = get_seccomp_rules(Thread::Vmm, Some(HypervisorType::Mshv)).unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|(number, _)| *number == libc::SYS_copy_file_range)
+        );
     }
 }
